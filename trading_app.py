@@ -2,20 +2,19 @@
 """
 Streamlit trading journal web app for Azri's Bursa Malaysia journal (V4.2 sheet).
 
-Reads the live Google Sheet (R2M tab) via the Sheets API, recomputes all metrics
-from raw trade rows (robust against formula/date quirks), and renders a dark-mode
-dashboard: stat cards (Net/Gross P&L, Volume, Charges, Win Rate), a monthly
-calendar grouped by week, and an open-positions table.
+INTERACTIVE journal: reads + WRITES the live Google Sheet (R2M tab) via the Drive
+API. Recomputes all metrics from raw trade rows (robust against formula/date quirks)
+and renders a dark-mode dashboard: stat cards, weekly calendar, open positions, an
+Add Trade / Close Trade form, and an Analytics page (equity curve, profit factor,
+avg hold, win rate by broker/stock/month, best/worst).
 
-No data is written back — this is a read-only viewer. The daily cron still owns
-price updates in the sheet.
+Read-only viewing is safe; writes append/update rows in the sheet using the same
+column layout as V4.2, so Hermes/Telegram (add_trade.py) and this app stay in sync.
 
 Run locally:  streamlit run trading_app.py
-Deploy free:  push to GitHub + Streamlit Cloud (see DEPLOY.md / chat guide).
+Deploy free:  push to GitHub + Streamlit Cloud.
 """
 
-import os
-import sys
 import datetime as dt
 from pathlib import Path
 
@@ -36,7 +35,6 @@ def _build_credentials():
     try:
         tok = dict(st.secrets["google_token"])
     except Exception:
-        # local laptop: read Hermes token file
         local = Path("C:/Users/A620M H/AppData/Local/hermes/google_token.json")
         if local.exists():
             tok = json.loads(local.read_text(encoding="utf-8"))
@@ -58,9 +56,6 @@ def build_services():
     creds = _build_credentials()
     drive = gs_build("drive", "v3", credentials=creds)
     return drive
-
-SCOPES = ["https://www.googleapis.com/auth/drive",
-          "https://www.googleapis.com/auth/spreadsheets"]
 
 SHEET_ID = "1hIp6FNNBXqoG811mc_M-YtYEPptK9s-y"
 TAB = "R2M"
@@ -97,25 +92,26 @@ def total_sell(sell_price, sell_qty, broker):
     return ssub - _broker_fee(ssub, broker) - _clearing(ssub) - _stamp(ssub) - _platform(broker)
 
 # simple in-memory cache (works in bare mode too)
-_cache = {"ts": 0.0, "df": None}
+_cache = {"ts": 0.0, "wb": None, "df": None}
 
-def load_rows():
-    """Download the .xlsx via Drive API, parse raw rows, recompute metrics."""
-    import time
-    now = time.time()
-    if _cache["df"] is not None and now - _cache["ts"] < 300:
-        return _cache["df"]
+def _download_wb():
     drive = build_services()
     fh = io.BytesIO()
-    dl = __import__("googleapiclient.http", fromlist=["MediaIoBaseDownload"]).MediaIoBaseDownload(
-        fh, drive.files().get_media(fileId=SHEET_ID))
+    dl = MediaIoBaseDownload(fh, drive.files().get_media(fileId=SHEET_ID))
     done = False
     while not done:
         try:
             _, done = dl.next_chunk()
         except StopIteration:
             break
-    wb = openpyxl.load_workbook(io.BytesIO(fh.getvalue()), data_only=True)
+    return openpyxl.load_workbook(io.BytesIO(fh.getvalue()))
+
+def load_rows():
+    """Download the .xlsx via Drive API, parse raw rows, recompute metrics."""
+    now = dt.datetime.now().timestamp()
+    if _cache["df"] is not None and now - _cache["ts"] < 120:
+        return _cache["df"]
+    wb = _download_wb()
     ws = wb[TAB]
     recs = []
     for r in range(TRADER_FIRST, TRADER_LAST + 1):
@@ -150,6 +146,7 @@ def load_rows():
         sell_date = dparse(COL["sell_date"])
         closed = sell_date is not None
         rec = {
+            "row": r,
             "stock": str(stock).strip(), "broker": broker,
             "buy_date": dparse(COL["buy_date"]), "buy_price": bp, "qty": qty,
             "tcost": tcost, "sell_date": sell_date, "sell_price": sp, "sell_qty": sq,
@@ -179,40 +176,99 @@ def load_rows():
     _cache["ts"] = now
     return df
 
+def _reupload(wb):
+    drive = build_services()
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    from googleapiclient.http import MediaIoBaseUpload
+    media = MediaIoBaseUpload(buf, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    drive.files().update(fileId=SHEET_ID, media=media).execute()
+    _cache["df"] = None  # force reload
+
+def add_trade(stock, broker, buy_date, buy_price, qty, buy_reason=""):
+    """Append a new BUY row. Leaves sell side blank => open position."""
+    wb = _download_wb()
+    ws = wb[TAB]
+    # find first empty stock row
+    r = None
+    for rr in range(TRADER_FIRST, TRADER_LAST + 1):
+        if not ws.cell(row=rr, column=COL["stock"]).value:
+            r = rr
+            break
+    if r is None:
+        st.error("No empty rows — sheet full.")
+        return False
+    ws.cell(row=r, column=COL["stock"], value=stock.upper())
+    ws.cell(row=r, column=COL["broker"], value=broker)
+    ws.cell(row=r, column=COL["buy_date"], value=buy_date.isoformat())
+    ws.cell(row=r, column=COL["buy_price"], value=buy_price)
+    ws.cell(row=r, column=COL["qty"], value=qty)
+    # prefill sell = buy (so P/L/ROI not blank per V4.2 convention) but leave SELL DATE empty => OPEN
+    ws.cell(row=r, column=COL["sell_price"], value=buy_price)
+    ws.cell(row=r, column=COL["sell_qty"], value=qty)
+    if buy_reason:
+        ws.cell(row=r, column=26, value=buy_reason)  # Z = BUY REASON
+    _reupload(wb)
+    return True
+
+def close_trade(row, sell_date, sell_price, sell_qty, sell_reason=""):
+    """Fill sell side of an existing open row."""
+    wb = _download_wb()
+    ws = wb[TAB]
+    ws.cell(row=row, column=COL["sell_date"], value=sell_date.isoformat())
+    ws.cell(row=row, column=COL["sell_price"], value=sell_price)
+    ws.cell(row=row, column=COL["sell_qty"], value=sell_qty)
+    if sell_reason:
+        ws.cell(row=row, column=27, value=sell_reason)  # AA = SELL REASON
+    _reupload(wb)
+    return True
 
 def compute_metrics(df):
     closed = df[df["closed"]]
     openp = df[~df["closed"]]
     realized = closed["realized"].sum()
     unrealized = openp["unrealized"].sum()
-    # Gross P&L = sum of (sell_subtotal - buy_subtotal), i.e. before fees
     gross = (closed["sell_sub"] - closed["buy_sub"]).sum()
-    # Total charges = all brokerage + tax across closed trades
     total_charges = (closed["buy_charges"].fillna(0) + closed["sell_charges"].fillna(0)).sum()
     wins = closed[closed["realized"] > 0]
     losses = closed[closed["realized"] < 0]
     win_rate = (len(wins) / len(closed) * 100) if len(closed) else 0.0
     total_lots = df["lots"].sum()
+    # profit factor
+    gross_win = wins["realized"].sum()
+    gross_loss = -losses["realized"].sum()
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0)
+    avg_hold = closed["days_hold"].mean() if len(closed) else 0.0
+    # recompute avg hold from real dates (DAYS HOLD column may be a live formula w/ no cache)
+    try:
+        bd = pd.to_datetime(closed["buy_date"], errors="coerce")
+        sd = pd.to_datetime(closed["sell_date"], errors="coerce")
+        hold_days = (sd - bd).dt.days
+        if hold_days.notna().any():
+            avg_hold = hold_days.dropna().mean()
+    except Exception:
+        pass
+    best = closed["realized"].max() if len(closed) else 0.0
+    worst = closed["realized"].min() if len(closed) else 0.0
     return {
-        "net_pl": realized + unrealized,
-        "realized": realized,
-        "unrealized": unrealized,
-        "gross_pl": gross,
-        "total_lots": total_lots,
-        "closed_trades": len(closed),
-        "open_positions": len(openp),
-        "total_charges": total_charges,
-        "win_rate": win_rate,
-        "wins": len(wins),
-        "losses": len(losses),
+        "net_pl": realized + unrealized, "realized": realized, "unrealized": unrealized,
+        "gross_pl": gross, "total_lots": total_lots, "closed_trades": len(closed),
+        "open_positions": len(openp), "total_charges": total_charges, "win_rate": win_rate,
+        "wins": len(wins), "losses": len(losses), "profit_factor": pf, "avg_hold": avg_hold,
+        "best": best, "worst": worst,
     }
 
+def equity_curve(df):
+    """Cumulative realized P/L over time (by sell date)."""
+    cl = df[df["closed"]].copy()
+    cl["sell_date"] = pd.to_datetime(cl["sell_date"], errors="coerce")
+    cl = cl.dropna(subset=["sell_date"]).sort_values("sell_date")
+    cl["cum"] = cl["realized"].cumsum()
+    return cl[["sell_date", "cum", "realized", "stock"]]
 
 # ---------------- UI -----------------------------------------------------------
-def main():
-    st.set_page_config(page_title="Trading Journal — R2M", layout="wide",
-                       initial_sidebar_state="collapsed")
-    # Dark theme via CSS
+def _css():
     st.markdown("""
     <style>
     body, .stApp { background:#0b0f17; color:#e6edf3; }
@@ -220,33 +276,16 @@ def main():
     .card { background:#111826; border:1px solid #1f2a3a; border-radius:14px; padding:14px 18px; }
     .card .label { color:#8b98a9; font-size:12px; letter-spacing:.04em; }
     .card .big { font-size:26px; font-weight:700; }
-    .pos { color:#22c55e; }
-    .neg { color:#ef4444; }
-    .neu { color:#3b82f6; }
+    .pos { color:#22c55e; } .neg { color:#ef4444; } .neu { color:#3b82f6; }
     .wk { background:#0e1626; border:1px solid #1f2a3a; border-radius:10px; padding:8px; }
     .wk-head { font-size:12px; color:#8b98a9; }
     .day { border-radius:8px; padding:6px 4px; text-align:center; font-size:12px; margin:2px 0; }
     .day-gain { background:#0f2a18; color:#22c55e; }
     .day-loss { background:#2a1212; color:#ef4444; }
-    .nav { font-size:13px; color:#8b98a9; }
     </style>
     """, unsafe_allow_html=True)
 
-    st.markdown("# 📈 Trading Journal — R2M Account")
-    try:
-        df = load_rows()
-    except Exception as e:
-        st.error(f"Failed to load sheet: {e}")
-        return
-
-    if df.empty:
-        st.warning("No trade rows found.")
-        return
-
-    m = compute_metrics(df)
-    st.caption(f"Live from Google Sheet · {len(df)} trades · updated {dt.datetime.now():%d %b %Y %H:%M}")
-
-    # ---- stat cards ----
+def show_dashboard(df, m):
     c1, c2, c3, c4 = st.columns(4)
     def card(col, label, value, cls, sub=""):
         col.markdown(f'<div class="card"><div class="label">{label}</div>'
@@ -254,18 +293,20 @@ def main():
                      f'<div class="label">{sub}</div></div>', unsafe_allow_html=True)
     card(c1, "NET P&L", f"{'+' if m['net_pl']>=0 else '−'}RM {abs(m['net_pl']):,.2f}",
          "pos" if m['net_pl']>=0 else "neg", f"GROSS {'+' if m['gross_pl']>=0 else '−'}RM {abs(m['gross_pl']):,.0f}")
-    card(c2, "TOTAL VOLUME", f"{m['total_lots']:,.0f} lots", "neu",
-         f"TRADES {m['closed_trades']} closed")
-    card(c3, "TOTAL CHARGES", f"RM {m['total_charges']:,.2f}", "neg",
-         "BROKERAGE & TAX")
-    card(c4, "WIN RATE", f"{m['win_rate']:.1f}%", "neu",
-         f"RATIO {m['wins']}W · {m['losses']}L")
+    card(c2, "TOTAL VOLUME", f"{m['total_lots']:,.0f} lots", "neu", f"TRADES {m['closed_trades']} closed")
+    card(c3, "TOTAL CHARGES", f"RM {m['total_charges']:,.2f}", "neg", "BROKERAGE & TAX")
+    card(c4, "WIN RATE", f"{m['win_rate']:.1f}%", "neu", f"RATIO {m['wins']}W · {m['losses']}L")
+
+    c5, c6, c7, c8 = st.columns(4)
+    pf = "∞" if m['profit_factor'] == float("inf") else f"{m['profit_factor']:.2f}"
+    card(c5, "PROFIT FACTOR", pf, "neu", "gross win / gross loss")
+    card(c6, "AVG HOLD", f"{m['avg_hold']:.1f} d", "neu", "closed trades")
+    card(c7, "BEST TRADE", f"+RM {m['best']:,.0f}", "pos", "realized")
+    card(c8, "WORST TRADE", f"−RM {abs(m['worst']):,.0f}", "neg", "realized")
 
     st.markdown("---")
-    # ---- calendar by month (default current month of data) ----
     st.markdown("### 📅 Journal Calendar")
     closed = df[df["closed"]].copy()
-    # coerce to datetime (object column from mixed parse)
     closed["sell_date"] = pd.to_datetime(closed["sell_date"], errors="coerce")
     if not closed.empty and closed["sell_date"].notna().any():
         closed["month"] = closed["sell_date"].dt.strftime("%Y-%m")
@@ -292,7 +333,6 @@ def main():
             st.markdown("</div>", unsafe_allow_html=True)
 
     st.markdown("---")
-    # ---- open positions ----
     st.markdown("### 🔓 Open Positions")
     openp = df[~df["closed"]][["stock", "broker", "buy_date", "buy_price", "qty", "current", "unrealized", "days_hold"]]
     if not openp.empty:
@@ -307,13 +347,96 @@ def main():
     else:
         st.caption("No open positions.")
 
-    # ---- closed trades table ----
     with st.expander("Closed trades"):
         cl = closed[["stock", "broker", "buy_date", "sell_date", "buy_price", "sell_price", "realized"]].copy()
         cl["buy_date"] = pd.to_datetime(cl["buy_date"], errors="coerce").dt.strftime("%Y-%m-%d")
         cl["sell_date"] = pd.to_datetime(cl["sell_date"], errors="coerce").dt.strftime("%Y-%m-%d")
         st.dataframe(cl, width="stretch", hide_index=True)
 
+def show_add_trade(df):
+    st.markdown("### ➕ Add Trade (Buy)")
+    with st.form("add_trade"):
+        c1, c2, c3 = st.columns(3)
+        stock = c1.text_input("Stock code", placeholder="e.g. OGX").upper().strip()
+        broker = c2.selectbox("Broker", ["M+", "MOOMOO"])
+        buy_date = c3.date_input("Buy date", dt.date.today())
+        c4, c5, c6 = st.columns(3)
+        buy_price = c4.number_input("Buy price (RM)", min_value=0.001, step=0.001, format="%.3f")
+        qty = c5.number_input("QTY (×100 shares)", min_value=1, step=1, help="Write number directly; ×100 = shares (e.g. 10 = 1,000 shares)")
+        buy_reason = c6.text_input("Buy reason (optional)")
+        if st.form_submit_button("Add Trade"):
+            if not stock:
+                st.error("Stock code required.")
+            else:
+                if add_trade(stock, broker, buy_date, buy_price, qty, buy_reason):
+                    st.success(f"Added {stock} ({broker}) — open position. Refresh to see it.")
+                    st.rerun()
+    st.markdown("---")
+    st.markdown("### ✏️ Close Trade (Sell)")
+    openp = df[~df["closed"]]
+    if openp.empty:
+        st.caption("No open positions to close.")
+        return
+    opts = {f"{r.stock} ({r.broker}) · bought {r.buy_price}": r for _, r in openp.iterrows()}
+    pick = st.selectbox("Select open position", list(opts.keys()))
+    sel = opts[pick]
+    with st.form("close_trade"):
+        c1, c2, c3 = st.columns(3)
+        sell_date = c1.date_input("Sell date", dt.date.today())
+        sell_price = c2.number_input("Sell price (RM)", min_value=0.001, step=0.001, format="%.3f", value=sel.buy_price)
+        sell_qty = c3.number_input("Sell QTY", min_value=1, step=1, value=int(sel.qty))
+        sell_reason = st.text_input("Sell reason (optional)")
+        if st.form_submit_button("Close Trade"):
+            if close_trade(int(sel.row), sell_date, sell_price, sell_qty, sell_reason):
+                st.success(f"Closed {sel.stock}. Refresh to see updated stats.")
+                st.rerun()
+
+def show_analytics(df, m):
+    st.markdown("### 📊 Analytics & Reflection")
+    ec = equity_curve(df)
+    if not ec.empty:
+        st.markdown("**Equity curve (cumulative realized P&L)**")
+        st.line_chart(ec.set_index("sell_date")["cum"])
+    # by broker
+    st.markdown("**By broker**")
+    br = df[df["closed"]].groupby("broker")["realized"].agg(["sum", "count"])
+    br["win%"] = (df[df["closed"]].assign(w=df[df["closed"]]["realized"]>0).groupby("broker")["w"].mean()*100).round(1)
+    st.dataframe(br, width="stretch")
+    # by stock
+    st.markdown("**By stock (top 10 by |P/L|)**")
+    stk = df[df["closed"]].groupby("stock")["realized"].agg(["sum", "count"]).sort_values("sum")
+    st.dataframe(stk.tail(10), width="stretch")
+    # monthly
+    st.markdown("**Monthly P&L**")
+    cl = df[df["closed"]].copy()
+    cl["sell_date"] = pd.to_datetime(cl["sell_date"], errors="coerce")
+    cl["month"] = cl["sell_date"].dt.strftime("%Y-%m")
+    mon = cl.groupby("month")["realized"].sum()
+    st.bar_chart(mon)
+
+def main():
+    st.set_page_config(page_title="Trading Journal — R2M", layout="wide", initial_sidebar_state="collapsed")
+    _css()
+    st.markdown("# 📈 Trading Journal — R2M Account")
+    try:
+        df = load_rows()
+    except Exception as e:
+        st.error(f"Failed to load sheet: {e}")
+        return
+    if df.empty:
+        st.warning("No trade rows found.")
+        return
+    m = compute_metrics(df)
+    st.caption(f"Live from Google Sheet · {len(df)} trades · updated {dt.datetime.now():%d %b %Y %H:%M}")
+
+    page = st.segmented_control("View", ["Dashboard", "Add Trade", "Analytics"], default="Dashboard")
+    st.markdown("---")
+    if page == "Dashboard":
+        show_dashboard(df, m)
+    elif page == "Add Trade":
+        show_add_trade(df)
+    else:
+        show_analytics(df, m)
 
 if __name__ == "__main__":
     main()
