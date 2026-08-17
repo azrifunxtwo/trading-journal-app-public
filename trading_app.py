@@ -22,44 +22,45 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-# ---- reuse Hermes google-workspace auth helpers -------------------------------
-_SCRIPTS = Path("C:/Users/A620M H/AppData/Local/hermes/skills/productivity/google-workspace/scripts")
-if str(_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS))
+# ---- self-contained Google auth (works on Streamlit Cloud + local) ----------
+import json
+import io
+import openpyxl
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build as gs_build
+from googleapiclient.http import MediaIoBaseDownload
 
-try:
-    from google_api import build_service
-    import openpyxl
-except Exception as e:  # pragma: no cover
-    st.error(f"Could not import google auth helper: {e}")
-    st.stop()
-
-# On Streamlit Cloud, credentials come from st.secrets (not the local Hermes home).
-# If secrets are present, materialize them to the paths build_service expects.
-def _materialize_secrets():
+def _build_credentials():
+    """Build OAuth credentials from st.secrets (Cloud) or local token file (laptop)."""
+    tok = None
     try:
-        import json, tempfile
-        tok = st.secrets.get("google_token")
-        sec = st.secrets.get("google_client_secret")
-        if tok and sec:
-            d = tempfile.gettempdir()
-            tp = Path(d) / "google_token.json"
-            sp = Path(d) / "google_client_secret.json"
-            tp.write_text(json.dumps(dict(tok)), encoding="utf-8")
-            sp.write_text(json.dumps(dict(sec)), encoding="utf-8")
-            # point the helper at these
-            import os
-            os.environ["GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE"] = str(tp)
-            os.environ["HERMES_GOOGLE_TOKEN"] = str(tp)
-            os.environ["HERMES_GOOGLE_CLIENT_SECRET"] = str(sp)
-            # monkeypatch the helper's paths
-            import google_api as _ga
-            _ga.TOKEN_PATH = tp
-            _ga.CLIENT_SECRET_PATH = sp
+        tok = dict(st.secrets["google_token"])
     except Exception:
-        pass  # local run: ignore, falls back to Hermes home
+        # local laptop: read Hermes token file
+        local = Path("C:/Users/A620M H/AppData/Local/hermes/google_token.json")
+        if local.exists():
+            tok = json.loads(local.read_text(encoding="utf-8"))
+    if not tok:
+        st.error("Google credentials not found. Set [google_token] in Streamlit Secrets "
+                 "or keep the local Hermes token file.")
+        st.stop()
+    return Credentials(
+        token=tok.get("token"),
+        refresh_token=tok.get("refresh_token"),
+        token_uri=tok.get("token_uri", "https://oauth2.googleapis.com/token"),
+        client_id=tok.get("client_id"),
+        client_secret=tok.get("client_secret"),
+        scopes=tok.get("scopes") or ["https://www.googleapis.com/auth/drive",
+                                      "https://www.googleapis.com/auth/spreadsheets"],
+    )
 
-_materialize_secrets()
+def build_services():
+    creds = _build_credentials()
+    drive = gs_build("drive", "v3", credentials=creds)
+    return drive
+
+SCOPES = ["https://www.googleapis.com/auth/drive",
+          "https://www.googleapis.com/auth/spreadsheets"]
 
 SHEET_ID = "1hIp6FNNBXqoG811mc_M-YtYEPptK9s-y"
 TAB = "R2M"
@@ -104,8 +105,7 @@ def load_rows():
     now = time.time()
     if _cache["df"] is not None and now - _cache["ts"] < 300:
         return _cache["df"]
-    drive = build_service("drive", "v3")
-    import io
+    drive = build_services()
     fh = io.BytesIO()
     dl = __import__("googleapiclient.http", fromlist=["MediaIoBaseDownload"]).MediaIoBaseDownload(
         fh, drive.files().get_media(fileId=SHEET_ID))
